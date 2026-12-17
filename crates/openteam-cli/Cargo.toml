@@ -9,3 +9,4 @@ crossterm = "0.29"
 bollard = "*"
 tokio = { version = "1", features = ["full"] }
 futures-util = "0.3"
+tar = "0.4"

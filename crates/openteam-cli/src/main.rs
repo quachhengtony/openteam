@@ -1,14 +1,18 @@
 use bollard::{
-    API_DEFAULT_VERSION, Docker,
+    API_DEFAULT_VERSION, Docker, body_full,
     plugin::ContainerCreateBody,
     query_parameters::{
         AttachContainerOptionsBuilder, CreateContainerOptions, StartContainerOptions,
+        UploadToContainerOptionsBuilder,
     },
 };
 use crossterm::terminal;
 use futures_util::StreamExt;
 use std::{env, io::Write};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+// Where the MITM CA cert gets placed inside the container; referenced by the CA-aware env vars.
+const CA_CERT_CONTAINER_PATH: &str = "/usr/local/share/ca-certificates/openteam-mitm-ca.pem";
 
 fn main() -> anyhow::Result<()> {
     let args = env::args().skip(1).collect::<Vec<String>>();
@@ -62,6 +66,9 @@ async fn launch_interactive_container_with_coding_agent() -> anyhow::Result<()> 
         120,
         API_DEFAULT_VERSION,
     )?;
+    // `host.containers.internal` is Podman's host-gateway DNS alias, resolving to the
+    // host machine from inside the container so traffic reaches the openteam-gateway proxy.
+    let gateway_proxy = "http://host.containers.internal:8080";
     let container = docker
         .create_container(
             Some(options),
@@ -69,6 +76,18 @@ async fn launch_interactive_container_with_coding_agent() -> anyhow::Result<()> 
                 image: Some("ghcr.io/anomalyco/opencode:latest".to_string()),
                 // cmd: Some(vec!["opencode".to_string()]),
                 // working_dir: Some("/workspace".to_string()),
+                env: Some(vec![
+                    format!("HTTP_PROXY={gateway_proxy}"),
+                    format!("HTTPS_PROXY={gateway_proxy}"),
+                    format!("http_proxy={gateway_proxy}"),
+                    format!("https_proxy={gateway_proxy}"),
+                    // Tools that don't use the OS trust store need the CA path spelled out directly.
+                    format!("NODE_EXTRA_CA_CERTS={CA_CERT_CONTAINER_PATH}"),
+                    format!("SSL_CERT_FILE={CA_CERT_CONTAINER_PATH}"),
+                    format!("REQUESTS_CA_BUNDLE={CA_CERT_CONTAINER_PATH}"),
+                    format!("CURL_CA_BUNDLE={CA_CERT_CONTAINER_PATH}"),
+                    format!("GIT_SSL_CAINFO={CA_CERT_CONTAINER_PATH}"),
+                ]),
                 tty: Some(true),
                 open_stdin: Some(true),
                 attach_stdin: Some(true),
@@ -81,8 +100,40 @@ async fn launch_interactive_container_with_coding_agent() -> anyhow::Result<()> 
 
     println!("Container created: {:?}", container);
 
+    install_gateway_ca_cert(&docker, &container.id).await?;
+
     println!("Attaching to container...");
     attach_to_container(&docker, &container.id).await?;
+
+    Ok(())
+}
+
+// Uploads the openteam-gateway's MITM CA cert into the container's trust store directory
+// (before the container is started) so TLS traffic through the proxy is trusted.
+async fn install_gateway_ca_cert(docker: &Docker, container_id: &str) -> anyhow::Result<()> {
+    let ca_cert_path = env::var("OPENTEAM_GATEWAY_CA_CERT")
+        .unwrap_or_else(|_| "../openteam-gateway/ca/ca-cert.pem".to_string());
+    let ca_cert_bytes = std::fs::read(&ca_cert_path)
+        .map_err(|e| anyhow::anyhow!("Failed to read gateway CA cert at {ca_cert_path}: {e}"))?;
+
+    let mut tar_builder = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(ca_cert_bytes.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    tar_builder.append_data(
+        &mut header,
+        "openteam-mitm-ca.pem",
+        ca_cert_bytes.as_slice(),
+    )?;
+    let tar_bytes = tar_builder.into_inner()?;
+
+    let options = UploadToContainerOptionsBuilder::default()
+        .path("/usr/local/share/ca-certificates")
+        .build();
+    docker
+        .upload_to_container(container_id, Some(options), body_full(tar_bytes.into()))
+        .await?;
 
     Ok(())
 }
