@@ -2,8 +2,8 @@ use bollard::{
     API_DEFAULT_VERSION, Docker, body_full,
     plugin::ContainerCreateBody,
     query_parameters::{
-        AttachContainerOptionsBuilder, CreateContainerOptions, StartContainerOptions,
-        UploadToContainerOptionsBuilder,
+        AttachContainerOptionsBuilder, CreateContainerOptions, ResizeContainerTTYOptionsBuilder,
+        StartContainerOptions, UploadToContainerOptionsBuilder,
     },
 };
 use crossterm::terminal;
@@ -167,6 +167,9 @@ async fn attach_to_container(docker: &Docker, container_id: &str) -> anyhow::Res
         return Err(err.into());
     }
 
+    resize_container_tty(docker, container_id).await;
+    let resize_task = spawn_resize_on_terminal_change(docker.clone(), container_id.to_string());
+
     // Host keyboard -> container stdin.
     let input_task = tokio::spawn(async move {
         let mut stdin = tokio::io::stdin();
@@ -208,6 +211,7 @@ async fn attach_to_container(docker: &Docker, container_id: &str) -> anyhow::Res
 
     // Stop forwarding input.
     input_task.abort();
+    resize_task.abort();
 
     // Restore host terminal.
     anyhow::Context::context(
@@ -216,4 +220,31 @@ async fn attach_to_container(docker: &Docker, container_id: &str) -> anyhow::Res
     )?;
 
     Ok(())
+}
+
+async fn resize_container_tty(docker: &Docker, container_id: &str) {
+    if let Ok((cols, rows)) = terminal::size() {
+        let options = ResizeContainerTTYOptionsBuilder::default()
+            .h(rows as i32)
+            .w(cols as i32)
+            .build();
+
+        let _ = docker.resize_container_tty(container_id, options).await;
+    }
+}
+
+fn spawn_resize_on_terminal_change(
+    docker: Docker,
+    container_id: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let Ok(mut sigwinch) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())
+        else {
+            return;
+        };
+        while sigwinch.recv().await.is_some() {
+            resize_container_tty(&docker, &container_id).await;
+        }
+    })
 }
